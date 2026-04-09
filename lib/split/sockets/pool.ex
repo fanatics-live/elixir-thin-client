@@ -58,6 +58,25 @@ defmodule Split.Sockets.Pool do
                {:ok, conn, resp} <- Conn.send_message(conn, message) do
             {{:ok, resp}, update_if_open(conn, state, caller)}
           else
+            {:error, conn, _error} when state == :reused ->
+              # Connection was reused but failed mid-request (stale socket after
+              # splitd restart). Disconnect the dead socket and retry once with
+              # a fresh connection within the same checkout window.
+              conn = Conn.disconnect(conn)
+
+              with {:ok, conn} <- Conn.connect(conn),
+                   {:ok, conn, resp} <- Conn.send_message(conn, message) do
+                NimblePool.update(caller, conn)
+                {{:ok, resp}, {:ok, conn}}
+              else
+                {:error, conn, retry_error} ->
+                  Logger.error(
+                    "Retry after stale connection also failed: #{inspect(retry_error)}"
+                  )
+
+                  {{:error, retry_error}, update_if_open(conn, :new, caller)}
+              end
+
             {:error, conn, error} ->
               {{:error, error}, update_if_open(conn, state, caller)}
           end
